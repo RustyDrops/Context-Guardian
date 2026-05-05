@@ -1,0 +1,10 @@
+services:
+  context-guardian:
+    build: .
+    container_name: context-guardian
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - GOOGLE_AI_API_KEY=${GOOGLE_AI_API_KEY}
+    restart: always

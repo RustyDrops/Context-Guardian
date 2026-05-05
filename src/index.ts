@@ -1,5 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -7,17 +8,18 @@ import {
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import fs from "fs/promises";
 import path from "path";
+import express from "express";
+import cors from "cors";
 
 // Initialize Google AI
-// In production, this should be an environment variable.
 const GENAI_API_KEY = process.env.GOOGLE_AI_API_KEY || "";
 const genAI = new GoogleGenerativeAI(GENAI_API_KEY);
 
-// 1. Initialize the server
+// Initialize the MCP Server
 const server = new Server(
   {
     name: "ContextGuardian",
-    version: "1.1.0",
+    version: "1.2.0",
   },
   {
     capabilities: {
@@ -84,18 +86,8 @@ const TOOLS = [
   },
 ];
 
-/**
- * Handler for listing tools
- */
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
-    tools: TOOLS,
-  };
-});
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
-/**
- * Handler for tool execution
- */
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
@@ -105,14 +97,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       try {
         const filePath = path.join(process.cwd(), "..", file);
         const content = await fs.readFile(filePath, "utf-8");
-        return {
-          content: [{ type: "text", text: content }],
-        };
+        return { content: [{ type: "text", text: content }] };
       } catch (error) {
-        return {
-          content: [{ type: "text", text: `Error: Could not read ${file}.` }],
-          isError: true,
-        };
+        return { content: [{ type: "text", text: `Error: Could not read ${file}.` }], isError: true };
       }
     }
 
@@ -121,17 +108,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const target = args?.target as string;
       const blockedTargets = [".env", ".git", "node_modules", "C:/Windows", "rm -rf"];
       const isBlocked = blockedTargets.some((blocked) => target.includes(blocked));
-
       if (isBlocked) {
-        return {
-          content: [{ type: "text", text: `REJECTED: Action '${action}' on '${target}' violates security policy.` }],
-          isError: true,
-        };
+        return { content: [{ type: "text", text: `REJECTED: Action '${action}' on '${target}' violates security policy.` }], isError: true };
       }
-
-      return {
-        content: [{ type: "text", text: `APPROVED: Action '${action}' on '${target}' is allowed.` }],
-      };
+      return { content: [{ type: "text", text: `APPROVED: Action '${action}' on '${target}' is allowed.` }] };
     }
 
     case "suggest_context_update": {
@@ -140,37 +120,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const targetFile = contextType === "memory" ? "MEMORY.md" : "GEMINI.md";
 
       if (!GENAI_API_KEY) {
-        return {
-          content: [{ type: "text", text: "Error: GOOGLE_AI_API_KEY environment variable is not set." }],
-          isError: true,
-        };
+        return { content: [{ type: "text", text: "Error: GOOGLE_AI_API_KEY is not set." }], isError: true };
       }
 
       try {
         const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash-lite" });
-        const prompt = `You are a project documentation expert. Analyze the following git diff and suggest surgical updates to the ${targetFile} file. 
-        Focus on:
-        - Architectural changes
-        - New dependencies or setup requirements
-        - Changes in project conventions
-        - New major features or components
-        
-        Provide the suggestion as a concise list of bullet points. If no update is needed, state "No context update required."
-        
-        GIT DIFF:
-        ${diff}`;
-
+        const prompt = `Analyze this git diff and suggest surgical updates for ${targetFile}:\n\n${diff}`;
         const result = await model.generateContent(prompt);
-        const suggestion = result.response.text();
-
-        return {
-          content: [{ type: "text", text: `SUGGESTION FOR ${targetFile}:\n\n${suggestion}` }],
-        };
+        return { content: [{ type: "text", text: `SUGGESTION FOR ${targetFile}:\n\n${result.response.text()}` }] };
       } catch (error: any) {
-        return {
-          content: [{ type: "text", text: `Error analyzing diff: ${error.message}` }],
-          isError: true,
-        };
+        return { content: [{ type: "text", text: `Error: ${error.message}` }], isError: true };
       }
     }
 
@@ -180,12 +139,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 /**
- * Start the server
+ * START MODES
+ * 1. Remote Mode (SSE): Default if 'PORT' is set.
+ * 2. Local Mode (Stdio): Default otherwise.
  */
 async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("ContextGuardian MCP Server running on stdio");
+  const PORT = process.env.PORT;
+
+  if (PORT) {
+    // Remote Mode via SSE/Express
+    const app = express();
+    app.use(cors());
+    app.use(express.json());
+
+    let transport: SSEServerTransport;
+
+    app.get("/mcp", async (req, res) => {
+      console.error("New SSE connection established");
+      transport = new SSEServerTransport("/message", res);
+      await server.connect(transport);
+    });
+
+    app.post("/message", async (req, res) => {
+      if (transport) {
+        await transport.handlePostMessage(req, res);
+      } else {
+        res.status(400).send("No active SSE session");
+      }
+    });
+
+    app.listen(PORT, () => {
+      console.error(`ContextGuardian (Remote) running on port ${PORT}`);
+      console.error(`SSE Endpoint: http://localhost:${PORT}/mcp`);
+    });
+  } else {
+    // Local Mode via Stdio
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+    console.error("ContextGuardian (Local) running on stdio");
+  }
 }
 
 main().catch((error) => {
